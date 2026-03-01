@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 
@@ -21,20 +22,25 @@ func NewClaudeProvider() (*ClaudeProvider, error) {
 	if err != nil {
 		return nil, fmt.Errorf("error loading .env file: %w", err)
 	}
-	if os.Getenv("ANTHROPIC_API_KEY") == "" {
+	apiKey := os.Getenv("ANTHROPIC_API_KEY")
+	if apiKey == "" {
 		return nil, fmt.Errorf("ANTHROPIC_API_KEY not set")
 	}
+
 	return &ClaudeProvider{
-		apiKey: os.Getenv("ANTHROPIC_API_KEY"),
+		apiKey: apiKey,
 		client: &http.Client{},
 	}, nil
 }
 
+// --- Request types ---
+
 type claudeRequest struct {
 	Model     string          `json:"model"`
 	MaxTokens int             `json:"max_tokens"`
+	System    string          `json:"system,omitempty"`
 	Messages  []claudeMessage `json:"messages"`
-	Tools     []claudeToolDef `json:"tools,omitempty"`
+	Tools     []claudeTool    `json:"tools,omitempty"`
 }
 
 type claudeMessage struct {
@@ -42,20 +48,45 @@ type claudeMessage struct {
 	Content interface{} `json:"content"`
 }
 
-type claudeToolDef struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"input_schema"`
+type claudeTool struct {
+	Name        string      `json:"name"`
+	Description string      `json:"description"`
+	InputSchema interface{} `json:"input_schema"`
+}
+
+// --- Content block types ---
+
+type textBlock struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type toolUseBlock struct {
+	Type  string          `json:"type"`
+	ID    string          `json:"id"`
+	Name  string          `json:"name"`
+	Input json.RawMessage `json:"input"`
+}
+
+type toolResultBlock struct {
+	Type      string `json:"type"`
+	ToolUseID string `json:"tool_use_id"`
+	Content   string `json:"content"`
+}
+
+// --- Response types ---
+
+type claudeContentBlock struct {
+	Type  string          `json:"type"`
+	Text  string          `json:"text,omitempty"`
+	ID    string          `json:"id,omitempty"`
+	Name  string          `json:"name,omitempty"`
+	Input json.RawMessage `json:"input,omitempty"`
 }
 
 type claudeResponse struct {
-	Content []struct {
-		Type  string         `json:"type"`
-		Text  string         `json:"text,omitempty"`
-		Name  string         `json:"name,omitempty"`
-		ID    string         `json:"id,omitempty"`
-		Input map[string]any `json:"input,omitempty"`
-	} `json:"content"`
+	StopReason string               `json:"stop_reason"`
+	Content    []claudeContentBlock `json:"content"`
 }
 
 func (p *ClaudeProvider) Chat(
@@ -66,18 +97,63 @@ func (p *ClaudeProvider) Chat(
 	options map[string]any,
 ) (*LLMResponse, error) {
 
-	var claudeMsgs []claudeMessage
+	var system string
+	var claudeMessages []claudeMessage
 
 	for _, m := range messages {
-		claudeMsgs = append(claudeMsgs, claudeMessage{
+		if m.Role == "system" {
+			system = m.Content
+			continue
+		}
+
+		// Tool result message (assistant tool call result coming back)
+		if m.Role == "tool" {
+			claudeMessages = append(claudeMessages, claudeMessage{
+				Role: "user",
+				Content: []toolResultBlock{
+					{
+						Type:      "tool_result",
+						ToolUseID: m.ToolCallID,
+						Content:   m.Content,
+					},
+				},
+			})
+			continue
+		}
+
+		// Assistant message with tool calls
+		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
+			var blocks []interface{}
+			if m.Content != "" {
+				blocks = append(blocks, textBlock{Type: "text", Text: m.Content})
+			}
+			for _, tc := range m.ToolCalls {
+				inputBytes, _ := json.Marshal(tc.Arguments)
+				blocks = append(blocks, toolUseBlock{
+					Type:  "tool_use",
+					ID:    tc.ID,
+					Name:  tc.Name,
+					Input: inputBytes,
+				})
+			}
+			claudeMessages = append(claudeMessages, claudeMessage{
+				Role:    "assistant",
+				Content: blocks,
+			})
+			continue
+		}
+
+		// Plain text message
+		claudeMessages = append(claudeMessages, claudeMessage{
 			Role:    m.Role,
 			Content: m.Content,
 		})
 	}
 
-	var claudeTools []claudeToolDef
+	// Build tools payload from ToolDefinition
+	var claudeTools []claudeTool
 	for _, t := range tools {
-		claudeTools = append(claudeTools, claudeToolDef{
+		claudeTools = append(claudeTools, claudeTool{
 			Name:        t.Function.Name,
 			Description: t.Function.Description,
 			InputSchema: t.Function.Parameters,
@@ -86,12 +162,16 @@ func (p *ClaudeProvider) Chat(
 
 	reqBody := claudeRequest{
 		Model:     model,
-		MaxTokens: 4096,
-		Messages:  claudeMsgs,
+		MaxTokens: 2048,
+		System:    system,
+		Messages:  claudeMessages,
 		Tools:     claudeTools,
 	}
 
-	bodyBytes, _ := json.Marshal(reqBody)
+	bodyBytes, err := json.Marshal(reqBody)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
+	}
 
 	req, err := http.NewRequestWithContext(
 		ctx,
@@ -113,25 +193,34 @@ func (p *ClaudeProvider) Chat(
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("Claude API error: %s — %s", resp.Status, string(body))
+	}
+
 	var claudeResp claudeResponse
 	if err := json.NewDecoder(resp.Body).Decode(&claudeResp); err != nil {
 		return nil, err
 	}
 
-	result := &LLMResponse{}
+	llmResp := &LLMResponse{}
 
-	for _, c := range claudeResp.Content {
-		if c.Type == "text" {
-			result.Content += c.Text
-		}
-		if c.Type == "tool_use" {
-			result.ToolCalls = append(result.ToolCalls, ToolCall{
-				ID:        c.ID,
-				Name:      c.Name,
-				Arguments: c.Input,
+	for _, block := range claudeResp.Content {
+		switch block.Type {
+		case "text":
+			llmResp.Content += block.Text
+		case "tool_use":
+			var args map[string]any
+			if err := json.Unmarshal(block.Input, &args); err != nil {
+				return nil, fmt.Errorf("failed to unmarshal tool input: %w", err)
+			}
+			llmResp.ToolCalls = append(llmResp.ToolCalls, ToolCall{
+				ID:        block.ID,
+				Name:      block.Name,
+				Arguments: args,
 			})
 		}
 	}
 
-	return result, nil
+	return llmResp, nil
 }

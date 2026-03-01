@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 
@@ -39,9 +40,19 @@ type openaiRequest struct {
 }
 
 type openaiMessage struct {
-	Role       string `json:"role"`
-	Content    string `json:"content,omitempty"`
-	ToolCallID string `json:"tool_call_id,omitempty"`
+	Role       string           `json:"role"`
+	Content    string           `json:"content,omitempty"`
+	ToolCallID string           `json:"tool_call_id,omitempty"`
+	ToolCalls  []openaiToolCall `json:"tool_calls,omitempty"` // needed for assistant messages
+}
+
+type openaiToolCall struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
 }
 
 type openaiTool struct {
@@ -58,15 +69,8 @@ type openaiFunction struct {
 type openaiResponse struct {
 	Choices []struct {
 		Message struct {
-			Content   string `json:"content"`
-			ToolCalls []struct {
-				ID       string `json:"id"`
-				Type     string `json:"type"`
-				Function struct {
-					Name      string `json:"name"`
-					Arguments string `json:"arguments"`
-				} `json:"function"`
-			} `json:"tool_calls"`
+			Content   string           `json:"content"`
+			ToolCalls []openaiToolCall `json:"tool_calls"`
 		} `json:"message"`
 	} `json:"choices"`
 }
@@ -82,11 +86,31 @@ func (p *OpenAIProvider) Chat(
 	var oaMessages []openaiMessage
 
 	for _, m := range messages {
-		oaMessages = append(oaMessages, openaiMessage{
+		msg := openaiMessage{
 			Role:       m.Role,
 			Content:    m.Content,
 			ToolCallID: m.ToolCallID,
-		})
+		}
+
+		// Assistant messages with tool calls must include the tool_calls array
+		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
+			for _, tc := range m.ToolCalls {
+				argsBytes, _ := json.Marshal(tc.Arguments)
+				msg.ToolCalls = append(msg.ToolCalls, openaiToolCall{
+					ID:   tc.ID,
+					Type: "function",
+					Function: struct {
+						Name      string `json:"name"`
+						Arguments string `json:"arguments"`
+					}{
+						Name:      tc.Name,
+						Arguments: string(argsBytes),
+					},
+				})
+			}
+		}
+
+		oaMessages = append(oaMessages, msg)
 	}
 
 	var oaTools []openaiTool
@@ -127,6 +151,12 @@ func (p *OpenAIProvider) Chat(
 		return nil, err
 	}
 	defer resp.Body.Close()
+
+	// Always check status before decoding
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("OpenAI API error: %s — %s", resp.Status, string(body))
+	}
 
 	var oaResp openaiResponse
 	if err := json.NewDecoder(resp.Body).Decode(&oaResp); err != nil {

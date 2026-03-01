@@ -50,10 +50,18 @@ func (t *ApplyPatchTool) Execute(ctx context.Context, args map[string]any) *Tool
 		}
 	}
 
-	err := git.ApplyUnifiedDiff(t.Root, diff, true)
-	if err != nil {
+	if err := git.ApplyUnifiedDiff(t.Root, diff, true); err != nil {
 		return &ToolResult{
-			ForLLM:  fmt.Sprintf("Patch validation failed: %v", err),
+			ForLLM: fmt.Sprintf(`Patch validation failed: %v
+
+Your diff was:
+%s
+
+The diff MUST start with these two lines before any @@ hunk:
+--- a/repo-agent/pkg/tools/search_repo.go
++++ b/repo-agent/pkg/tools/search_repo.go
+
+Then the @@ hunk follows. Fix and retry.`, err, diff),
 			IsError: true,
 			Err:     err,
 		}

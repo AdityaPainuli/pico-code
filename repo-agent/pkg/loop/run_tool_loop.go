@@ -46,6 +46,9 @@ func RunToolLoop(ctx context.Context, config ToolLoopConfig, messages []provider
 			finalContent = response.Content
 			break
 		}
+
+		fmt.Println("LLM response content:", response.Content)
+		fmt.Println("Tool calls:", len(response.ToolCalls), "Tool calls name:", response.ToolCalls[0].Name)
 		// Append assistant message
 		messages = append(messages, provider.Message{
 			Role:      "assistant",
@@ -61,6 +64,12 @@ func RunToolLoop(ctx context.Context, config ToolLoopConfig, messages []provider
 			if contentForLLM == "" && result.Err != nil {
 				contentForLLM = result.Err.Error()
 			}
+
+			if contentForLLM == "" {
+				contentForLLM = "tool executed successfully with no output"
+			}
+
+			fmt.Printf("Tool %s result being sent to LLM: %q\n", tc.Name, contentForLLM)
 
 			messages = append(messages, provider.Message{
 				Role:       "tool",
